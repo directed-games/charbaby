@@ -50,3 +50,15 @@ def test_usd_basis_curves_and_gltf2_rigged_cards_exporters(tmp_path: Path) -> No
     assert len(gltf["skins"]) == 1 and len(gltf["animations"]) == 1
     prim_attr = gltf["meshes"][0]["primitives"][0]["attributes"]
     assert "JOINTS_0" in prim_attr and "WEIGHTS_0" in prim_attr
+
+    # Regression for issue #2: glTF 2.0 requires zero-weight skinning slots to use joint index 0.
+    def _read_vec4(attr_name: str, expected_comp: int, dtype: str) -> np.ndarray:
+        acc = gltf["accessors"][prim_attr[attr_name]]
+        bv = gltf["bufferViews"][acc["bufferView"]]
+        assert acc["type"] == "VEC4" and acc["componentType"] == expected_comp
+        offset = 28 + j_len + bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        return np.frombuffer(raw, dtype=dtype, count=4 * acc["count"], offset=offset)
+
+    j_arr = _read_vec4("JOINTS_0", 5121, "u1")
+    w_arr = _read_vec4("WEIGHTS_0", 5126, "<f4")
+    assert np.all(j_arr[w_arr == 0.0] == 0)

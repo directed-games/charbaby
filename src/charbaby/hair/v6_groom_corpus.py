@@ -212,6 +212,20 @@ def synthesize_v6_style_guides(
     }
 
 
+def _pairwise_rms_mm(flat: np.ndarray, block_rows: int = 4) -> np.ndarray:
+    """Compute pairwise RMS distance matrix in mm using bounded-memory row blocks."""
+    n = len(flat)
+    step = max(1, int(block_rows))
+    out = np.empty((n, n), dtype=flat.dtype)
+    for start in range(0, n, step):
+        rows = slice(start, start + step)
+        diff = flat[rows, None, :] - flat[None, :, :]
+        np.square(diff, out=diff)
+        out[rows] = np.sqrt(np.maximum(diff.mean(axis=-1), 0.0)) * 1000.0
+        del diff
+    return out
+
+
 def audit_legacy_10k_and_v6_36_corpus() -> dict[str, Any]:
     """Audit existing Goal 24 10K procedural generator vs V6 36-style distinct geometry benchmark!"""
     # Sample 512 grooms from Goal 24 10K generator to measure diversity, duplicates, torsion & length spread
@@ -225,8 +239,8 @@ def audit_legacy_10k_and_v6_36_corpus() -> dict[str, Any]:
     curv = np.linalg.norm(t_u[:, :, 1:, :] - t_u[:, :, :-1, :], axis=-1).mean(axis=(-1, -2))
     # Pairwise nearest-neighbor distance across 512 grooms (checks duplicate collapse)
     flat = g24["rel_curves"].reshape(512, -1)
-    # Normalize by sqrt(dim) -> RMS mm
-    dmat = np.sqrt(np.maximum(((flat[:, None, :] - flat[None, :, :]) ** 2).mean(axis=-1), 0.0)) * 1000.0
+    # Normalize by sqrt(dim) -> RMS mm (blocked to bound temporary allocation to ~48 MiB instead of 6 GiB)
+    dmat = _pairwise_rms_mm(flat)
     np.fill_diagonal(dmat, 1e9)
     nn_mm_g24 = dmat.min(axis=1)
 
@@ -247,7 +261,7 @@ def audit_legacy_10k_and_v6_36_corpus() -> dict[str, Any]:
         fam_counts[sp.family_group] = fam_counts.get(sp.family_group, 0) + 1
 
     v6_mat = np.stack(v6_flats, axis=0)
-    d_v6 = np.sqrt(np.maximum(((v6_mat[:, None, :] - v6_mat[None, :, :]) ** 2).mean(axis=-1), 0.0)) * 1000.0
+    d_v6 = _pairwise_rms_mm(v6_mat)
     np.fill_diagonal(d_v6, 1e9)
     nn_mm_v6 = d_v6.min(axis=1)
 

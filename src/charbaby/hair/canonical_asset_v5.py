@@ -211,16 +211,26 @@ class CharacterGroomBinding:
     collision_penetration_count: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def is_valid_for(self, asset: CanonicalGroomV5, target_faces: np.ndarray, target_n_verts: int) -> tuple[bool, str]:
-        """Automatically detect & invalidate stale bindings if groom OR target mesh topology changed!"""
+    def is_valid_for_asset(self, asset: CanonicalGroomV5) -> tuple[bool, str]:
+        """Verify that this binding matches the supplied groom asset's hash and guide count."""
         cur_asset_h = asset.compute_asset_hash()
         if cur_asset_h != self.asset_hash:
             return False, f"asset_hash_mismatch ({self.asset_hash} != {cur_asset_h})"
+        n_guides = len(asset.guide_id)
+        if len(self.guide_tri_idx) != n_guides:
+            return False, f"guide_count_mismatch ({len(self.guide_tri_idx)} != {n_guides})"
+        if len(self.guide_retargeted_world) != n_guides:
+            return False, f"retargeted_guide_count_mismatch ({len(self.guide_retargeted_world)} != {n_guides})"
+        return True, "valid"
+
+    def is_valid_for(self, asset: CanonicalGroomV5, target_faces: np.ndarray, target_n_verts: int) -> tuple[bool, str]:
+        """Automatically detect & invalidate stale bindings if groom OR target mesh topology changed!"""
+        ok_asset, reason_asset = self.is_valid_for_asset(asset)
+        if not ok_asset:
+            return False, reason_asset
         cur_topo_h = compute_mesh_topology_hash(target_faces, target_n_verts)
         if cur_topo_h != self.target_mesh_topology_hash:
             return False, f"topology_hash_mismatch ({self.target_mesh_topology_hash} != {cur_topo_h})"
-        if len(self.guide_tri_idx) != len(asset.guide_id):
-            return False, f"guide_count_mismatch ({len(self.guide_tri_idx)} != {len(asset.guide_id)})"
         return True, "valid"
 
 

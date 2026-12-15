@@ -491,6 +491,32 @@ def certify_cmd(
     raise typer.Exit(code=subprocess.run(cmd, check=False).returncode)
 
 
+def _require_binding_valid_for_asset(
+    groom: Any,
+    binding_obj: Any,
+    *,
+    asset: Path,
+    binding: Path,
+) -> None:
+    """Exit with code 2 before writing any output if a binding does not match the current groom asset."""
+    ok, reason = binding_obj.is_valid_for_asset(groom)
+    if not ok:
+        typer.echo(
+            json.dumps(
+                {
+                    "valid": False,
+                    "error": "stale_binding",
+                    "asset": str(asset),
+                    "binding": str(binding),
+                    "reason": reason,
+                    "hint": "Binding does not match the current asset. Run `hairbench bind` on the current asset to regenerate the binding.",
+                },
+                indent=2,
+            )
+        )
+        raise typer.Exit(code=2)
+
+
 @hairbench_app.command("validate")
 def v5_validate_cmd(
     asset: Path = typer.Option(..., "--asset", help="Path to .cbhair v3 (or legacy v2) canonical hairstyle asset"),
@@ -514,9 +540,22 @@ def v5_validate_cmd(
             md = np.load(target_mesh)
             ok, reason = b.is_valid_for(g, md["faces"].astype(np.int32), len(md["verts"]))
             b_rep["binding_valid"] = ok
+            b_rep["topology_checked"] = True
             b_rep["reason"] = reason
             if not ok:
+                b_rep["hint"] = "Re-run `hairbench bind` on the current asset and target mesh."
                 rep["valid"] = False
+        else:
+            ok, reason = b.is_valid_for_asset(g)
+            b_rep["topology_checked"] = False
+            if not ok:
+                b_rep["binding_valid"] = False
+                b_rep["reason"] = reason
+                b_rep["hint"] = "Binding does not match the current asset. Run `hairbench bind` on the current asset."
+                rep["valid"] = False
+            else:
+                b_rep["asset_valid"] = True
+                b_rep["reason"] = "asset_valid_topology_unchecked"
         rep["binding"] = b_rep
     typer.echo(json.dumps(rep, indent=2))
     if not rep["valid"]:
@@ -598,6 +637,7 @@ def v5_animate_cmd(
 
     g = load_canonical_groom_v3(asset)
     b = load_character_binding(binding)
+    _require_binding_valid_for_asset(g, b, asset=asset, binding=binding)
     hc = b.guide_rest_roots_world.mean(axis=0).astype(np.float32)
     hc[2] -= 0.04
     hr = np.array([0.078, 0.092, 0.106], dtype=np.float32)
@@ -631,6 +671,7 @@ def v5_export_cmd(
 
     g = load_canonical_groom_v3(asset)
     b = load_character_binding(binding)
+    _require_binding_valid_for_asset(g, b, asset=asset, binding=binding)
     gw = b.guide_retargeted_world.astype(np.float32)
     rad = (g.guide_diameter_um * 0.5e-6).astype(np.float32)
     f_l = fmt.lower().strip()

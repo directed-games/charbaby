@@ -161,9 +161,12 @@ def _closest_point_on_triangle_batch(
     vb = d5 * d2 - d1 * d6
     va = d3 * d6 - d5 * d4
 
-    # Default interior projection
+    # Default interior projection (scale-invariant guard against degenerate/collinear triangles)
     denom = va + vb + vc
-    safe_d = np.where(np.abs(denom) > 1e-12, denom, 1.0)
+    scale4 = np.sum(ab * ab, axis=-1) * np.sum(ac * ac, axis=-1)
+    cutoff = 32.0 * np.finfo(denom.dtype).eps * scale4
+    valid_int = (scale4 > 0.0) & (denom > cutoff)
+    safe_d = np.where(valid_int, denom, 1.0)
     v_int = vb / safe_d
     w_int = vc / safe_d
     u_int = 1.0 - v_int - w_int
@@ -178,7 +181,8 @@ def _closest_point_on_triangle_batch(
     # Edge AB
     m_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0) & (~m_a) & (~m_b)
     if np.any(m_ab):
-        t = np.clip(d1[m_ab] / np.maximum(d1[m_ab] - d3[m_ab], 1e-12), 0.0, 1.0)
+        denom_ab = d1[m_ab] - d3[m_ab]
+        t = np.where(denom_ab > 0.0, np.clip(d1[m_ab] / np.where(denom_ab > 0.0, denom_ab, 1.0), 0.0, 1.0), 0.0)
         bary[m_ab] = np.stack([1.0 - t, t, np.zeros_like(t)], axis=-1)
     # Vertex C
     m_c = (d6 >= 0.0) & (d5 <= d6)
@@ -186,13 +190,43 @@ def _closest_point_on_triangle_batch(
     # Edge AC
     m_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0) & (~m_a) & (~m_c)
     if np.any(m_ac):
-        t = np.clip(d2[m_ac] / np.maximum(d2[m_ac] - d6[m_ac], 1e-12), 0.0, 1.0)
+        denom_ac = d2[m_ac] - d6[m_ac]
+        t = np.where(denom_ac > 0.0, np.clip(d2[m_ac] / np.where(denom_ac > 0.0, denom_ac, 1.0), 0.0, 1.0), 0.0)
         bary[m_ac] = np.stack([1.0 - t, np.zeros_like(t), t], axis=-1)
     # Edge BC
     m_bc = (va <= 0.0) & ((d4 - d3) >= 0.0) & ((d5 - d6) >= 0.0) & (~m_b) & (~m_c)
     if np.any(m_bc):
-        t = np.clip((d4[m_bc] - d3[m_bc]) / np.maximum((d4[m_bc] - d3[m_bc]) + (d5[m_bc] - d6[m_bc]), 1e-12), 0.0, 1.0)
+        num_bc = d4[m_bc] - d3[m_bc]
+        denom_bc = num_bc + (d5[m_bc] - d6[m_bc])
+        t = np.where(denom_bc > 0.0, np.clip(num_bc / np.where(denom_bc > 0.0, denom_bc, 1.0), 0.0, 1.0), 0.0)
         bary[m_bc] = np.stack([np.zeros_like(t), 1.0 - t, t], axis=-1)
+
+    # Fallback for collinear/degenerate triangles where interior projection is ill-conditioned:
+    # project onto the three edges AB, AC, BC and pick the closest point.
+    m_deg = (~valid_int) & (~m_a) & (~m_b) & (~m_c) & (~m_ab) & (~m_ac) & (~m_bc)
+    if np.any(m_deg):
+        p_d, a_d, b_d, c_d = p[m_deg], a[m_deg], b[m_deg], c[m_deg]
+        best_d2 = np.full(len(p_d), np.inf, dtype=p_d.dtype)
+        best_b = np.zeros((len(p_d), 3), dtype=p_d.dtype)
+        best_b[:, 0] = 1.0
+        for e0, e1, i0, i1 in ((a_d, b_d, 0, 1), (a_d, c_d, 0, 2), (b_d, c_d, 1, 2)):
+            seg = e1 - e0
+            seg_len2 = np.sum(seg * seg, axis=-1)
+            t_e = np.where(
+                seg_len2 > 0.0,
+                np.clip(np.sum((p_d - e0) * seg, axis=-1) / np.where(seg_len2 > 0.0, seg_len2, 1.0), 0.0, 1.0),
+                0.0,
+            )
+            pt_e = e0 + t_e[:, None] * seg
+            d2_e = np.sum((p_d - pt_e) ** 2, axis=-1)
+            imp = d2_e < best_d2
+            if np.any(imp):
+                best_d2[imp] = d2_e[imp]
+                cand_b = np.zeros((int(imp.sum()), 3), dtype=p_d.dtype)
+                cand_b[:, i0] = 1.0 - t_e[imp]
+                cand_b[:, i1] = t_e[imp]
+                best_b[imp] = cand_b
+        bary[m_deg] = best_b
 
     bary = np.clip(bary, 0.0, 1.0)
     bary /= np.maximum(bary.sum(axis=-1, keepdims=True), 1e-12)

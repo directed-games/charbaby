@@ -189,6 +189,8 @@ def export_gltf2_rigged_hair_cards_glb(
     uv_arr = np.asarray(uvs, dtype="<f4")
     j_arr = np.asarray(joints, dtype="<u1")
     w_arr = np.asarray(weights, dtype="<f4")
+    # glTF 2.0 requires zero-weight skinning slots to use joint index 0 (ACCESSOR_JOINTS_USED_ZERO_WEIGHT).
+    j_arr[w_arr == 0.0] = 0
     idx_arr = np.asarray(indices, dtype="<u4")
 
     # Inverse bind matrices for B+1 joints (joint 0 = head root at origin; joints 1..B = bone_pos in Y-up)

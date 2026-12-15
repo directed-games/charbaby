@@ -74,3 +74,49 @@ def test_v6_anatomical_retarget_identity_cross_topo_no_blunt_fringe_and_reject()
     assert rig_aud["independent_root_err_max_mm"] < 0.05
     assert rig_aud["min_frame_det"] > 0.999
     assert rig_aud["n_degenerate_frames"] == 0
+
+
+def test_v6_same_head_identity_preserves_distinct_roots_and_provenance() -> None:
+    """Regression for issue #4: same-head retargeting preserves distinct roots on one face and audits identity error."""
+    v, f, hw = _make_head(0.088, 0.102, 0.116, n_lat=30, n_lon=48)
+    face = 2208
+    ids = np.full(4, face, dtype=np.int32)
+    b = np.array(
+        [[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5], [0.375, 0.375, 0.25]],
+        dtype=np.float32,
+    )
+    source = (b @ v[f[face]]).astype(np.float32)
+    guides = source[:, None, :] + np.linspace(0.0, 0.045, 8, dtype=np.float32)[None, :, None] * np.array([0.0, 0.0, 1.0], np.float32)
+
+    # 1. Stock encode -> same-head retarget preserves all 4 distinct roots within < 0.1 mm
+    enc = encode_guides_to_anatomical_canonical_v6(guides, v, f, hw)
+    out = retarget_groom_style_preserving_v6(enc, v, f, hw, character_id="identity_same")
+    roots = out["guides_world"][:, 0]
+    disp_mm = np.linalg.norm(roots - source, axis=-1) * 1000.0
+    assert len(np.unique(roots, axis=0)) == 4
+    assert float(disp_mm.max()) < 0.01
+    assert out["audit"]["identity_attachment_reused"] is True
+    assert out["audit"]["identity_root_error_max_mm"] < 0.01
+    assert out["audit"]["identity_roots_over_0_1mm"] == 0
+
+    # 2. Explicit authored attachments are accepted, preserved, and validated against bad inputs
+    enc_auth = encode_guides_to_anatomical_canonical_v6(guides, v, f, hw, source_tri_idx=ids, source_bary=b)
+    assert enc_auth["source_attachment_provenance"] == "authored"
+    out_auth = retarget_groom_style_preserving_v6(enc_auth, v, f, hw, character_id="identity_authored")
+    assert out_auth["audit"]["identity_attachment_reused"] is True
+    assert np.array_equal(out_auth["tri_idx"], ids)
+    np.testing.assert_allclose(out_auth["bary"], b, atol=1e-6)
+
+    with pytest.raises(ValueError, match="Invalid authored source attachments"):
+        encode_guides_to_anatomical_canonical_v6(guides, v, f, hw, source_tri_idx=np.full(4, len(f) + 5, np.int32), source_bary=b)
+
+    # 3. Changing rest vertices or head weights disables exact reuse and reports reuse unavailable
+    v_shifted = v.copy()
+    v_shifted[:, 0] += 0.002
+    out_diff_v = retarget_groom_style_preserving_v6(enc_auth, v_shifted, f, hw, character_id="shifted_head")
+    assert out_diff_v["audit"]["identity_attachment_reused"] is False
+
+    hw_mod = hw.copy()
+    hw_mod[0] = 0.5
+    out_diff_hw = retarget_groom_style_preserving_v6(enc_auth, v, f, hw_mod, character_id="changed_hw")
+    assert out_diff_hw["audit"]["identity_attachment_reused"] is False

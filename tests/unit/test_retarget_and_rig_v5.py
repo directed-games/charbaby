@@ -12,6 +12,7 @@ from charbaby.hair.canonical_asset_v5 import (
 from charbaby.hair.physical_material import HairMaterialV5
 from charbaby.hair.retarget_groom import (
     IncompatibleAnatomyError,
+    bind_points_to_mesh_barycentric,
     extract_anatomical_head_landmarks,
     retarget_canonical_groom_to_target,
 )
@@ -172,3 +173,29 @@ def test_cross_topology_retargeting_anatomy_rejection_and_rig_deformation() -> N
     # 5. Optional bone-chain proxy rig for bone-only / hair-card runtimes
     proxy = build_bone_chain_proxy_rig(bind.guide_retargeted_world, groom.guide_primary_lock_id, n_chains=12, joints_per_chain=5)
     assert proxy["n_chains"] == 12 and proxy["total_bones"] == 60
+
+
+def test_bind_points_to_mesh_barycentric_fine_scale_and_collinear_triangles() -> None:
+    """Regression for issue #1: fine-scale triangles (< 1 mm) and collinear triangles must not collapse to vertex A."""
+    import itertools
+
+    v = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    faces = np.array([[0, 1, 2]], dtype=np.int32)
+    _, bary, pt, _ = bind_points_to_mesh_barycentric(np.array([[1.0, 1.0, 2.0]]) / 8192.0, v / 2048.0, faces)
+    np.testing.assert_array_equal(bary, [[0.5, 0.25, 0.25]])
+    np.testing.assert_array_equal(pt, np.array([[1.0, 1.0, 0.0]]) / 8192.0)
+
+    # Full exact dyadic grid across fine scales 2^-8 .. 2^-13, all 6 winding/vertex orders, and plane offsets
+    w = np.array([(i, j, 16 - i - j) for i in range(17) for j in range(17 - i)]) / 16.0
+    for n, order, z in itertools.product(range(8, 14), itertools.permutations(range(3)), (-1, 0, 1)):
+        s = 2.0 ** -n
+        target = w @ (v * s)
+        _, weights, pts, _ = bind_points_to_mesh_barycentric(target + [0.0, 0.0, z * s], v * s, np.array([order], dtype=np.int32))
+        np.testing.assert_array_equal(pts, target.astype(np.float32))
+        np.testing.assert_array_equal(weights, w[:, order].astype(np.float32))
+
+    # Collinear degenerate triangle should project onto its edge instead of collapsing to vertex A
+    v_col = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    _, b_col, p_col, _ = bind_points_to_mesh_barycentric(np.array([[1.5, 0.25, 0.0]]), v_col, faces)
+    np.testing.assert_allclose(p_col, [[1.5, 0.0, 0.0]], atol=1e-6)
+    assert np.isclose(b_col.sum(), 1.0, atol=1e-6) and np.all(b_col >= 0.0)

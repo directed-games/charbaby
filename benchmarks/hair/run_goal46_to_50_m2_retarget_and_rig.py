@@ -273,13 +273,25 @@ def main() -> None:
     print("\n[1/5] Goal 46: Identity transfer verification + non-humanoid rejection gate...", flush=True)
     id_bob = retarget_groom_style_preserving_v6(enc_bob, vv, fv, hwv, character_id="identity_vela", preserve_length=True)
     id_spk = retarget_groom_style_preserving_v6(enc_spk, vt, ft, hwt, character_id="identity_rex", preserve_length=True)
+    bob_src_disp_mm = np.linalg.norm(id_bob["guides_world"][:, 0, :] - d_v6_bob["guides"][:, 0, :].astype(np.float32), axis=-1) * 1000.0
+    spk_src_disp_mm = np.linalg.norm(id_spk["guides_world"][:, 0, :] - d_v6_spk["guides"][:, 0, :].astype(np.float32), axis=-1) * 1000.0
+    id_bob_audit = {
+        **id_bob["audit"],
+        "source_root_err_max_mm": round(float(bob_src_disp_mm.max()), 6),
+        "source_roots_over_0_1mm": int((bob_src_disp_mm > 0.1).sum()),
+    }
+    id_spk_audit = {
+        **id_spk["audit"],
+        "source_root_err_max_mm": round(float(spk_src_disp_mm.max()), 6),
+        "source_roots_over_0_1mm": int((spk_src_disp_mm > 0.1).sum()),
+    }
     # Non-humanoid box rejection check
     rej_ok = False
     try:
         extract_anatomical_landmarks_v6(np.random.default_rng(1).uniform(-2.0, 2.0, (500, 3)).astype(np.float32), np.zeros((500, 3), np.int32))
     except IncompatibleAnatomyError:
         rej_ok = True
-    print(f"  Identity bob={id_bob['audit']} | spiky={id_spk['audit']} | non_humanoid_rejected={rej_ok}", flush=True)
+    print(f"  Identity bob={id_bob_audit} | spiky={id_spk_audit} | non_humanoid_rejected={rej_ok}", flush=True)
 
     # 2. Goal 47 Live Cycles 5.3 OptiX Hero Character Swaps (Direct V5 vs V6 A/B fixing V6-06!)
     print("\n[2/5] Goal 47: Retargeting V6 Bob -> Rex & V6 Spiky -> Vela + Live Cycles 5.3 OptiX hero swap renders...", flush=True)
@@ -462,7 +474,7 @@ def main() -> None:
         "milestone": "M2",
         "goals": "46-50",
         "review_status": "SELF_CHECKED",
-        "goal46_identity_roundtrip": {"vela": id_bob["audit"], "rex": id_spk["audit"], "non_humanoid_rejected": rej_ok},
+        "goal46_identity_roundtrip": {"vela": id_bob_audit, "rex": id_spk_audit, "non_humanoid_rejected": rej_ok},
         "goal47_hero_swaps_cycles": {"bob_on_rex": rt_bob_on_rex["audit"], "spiky_on_vela": rt_spk_on_vela["audit"]},
         "goal48_independent_skin_rig": rig_results,
         "goal49_12heads_4topos_summary": {

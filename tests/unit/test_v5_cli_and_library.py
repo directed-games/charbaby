@@ -120,3 +120,87 @@ def test_v5_headless_cli_workflow_end_to_end(tmp_path: Path) -> None:
     # 7. reconstruct command check
     r7 = runner.invoke(hairbench_app, ["reconstruct", "--character", "vela"])
     assert r7.exit_code == 0
+
+
+def test_v5_cli_rejects_stale_binding_on_validate_export_and_animate(tmp_path: Path) -> None:
+    """Regression for issue #5: stale bindings must fail with exit 2 before creating or overwriting outputs."""
+    runner = CliRunner()
+    orig_p = tmp_path / "bob.cbhair"
+    trim_p = tmp_path / "bob_trimmed.cbhair"
+    mesh_p = tmp_path / "head.npz"
+    save_canonical_groom_v3(orig_p, _make_canonical_bob(G=96, K=8))
+    vt, ft, hwt = _build_uv_ellipsoid_head(24, 36, rx=0.085, ry=0.098, rz=0.112)
+    np.savez(mesh_p, verts=vt, faces=ft, head_weight=hwt)
+
+    r_bind = runner.invoke(
+        hairbench_app,
+        ["bind", "--asset", str(orig_p), "--target-mesh", str(mesh_p), "--out-dir", str(tmp_path / "orig_bind"), "--n-strands", "1024"],
+    )
+    assert r_bind.exit_code == 0, r_bind.output
+    old_bind_p = Path(json.loads(r_bind.output)["binding"])
+
+    r_edit = runner.invoke(hairbench_app, ["edit", "--asset", str(orig_p), "--trim-cm", "3", "--out", str(trim_p)])
+    assert r_edit.exit_code == 0, r_edit.output
+
+    # 1. Matching binding without --target-mesh passes asset check and reports topology unchecked
+    r_val_ok = runner.invoke(hairbench_app, ["validate", "--asset", str(orig_p), "--binding", str(old_bind_p)])
+    assert r_val_ok.exit_code == 0, r_val_ok.output
+    val_ok = json.loads(r_val_ok.output)
+    assert val_ok["valid"] is True
+    assert val_ok["binding"]["topology_checked"] is False
+    assert val_ok["binding"]["asset_valid"] is True
+
+    # 2. Stale binding without --target-mesh fails conclusively with exit 2
+    r_val_stale = runner.invoke(hairbench_app, ["validate", "--asset", str(trim_p), "--binding", str(old_bind_p)])
+    assert r_val_stale.exit_code == 2, r_val_stale.output
+    val_stale = json.loads(r_val_stale.output)
+    assert val_stale["valid"] is False
+    assert val_stale["binding"]["binding_valid"] is False
+    assert val_stale["binding"]["reason"].startswith("asset_hash_mismatch")
+
+    # 3. Stale export (GLB & USDA) and animate fail with exit 2 before creating or replacing destination files
+    sentinel = b"EXISTING_CONTENT_MUST_REMAIN_UNTOUCHED"
+    for fmt in ("glb", "usda"):
+        new_out = tmp_path / f"stale_new.{fmt}"
+        r_exp_new = runner.invoke(
+            hairbench_app,
+            ["export", "--asset", str(trim_p), "--binding", str(old_bind_p), "--format", fmt, "--out", str(new_out)],
+        )
+        assert r_exp_new.exit_code == 2, r_exp_new.output
+        assert not new_out.exists()
+        exp_payload = json.loads(r_exp_new.output)
+        assert exp_payload["reason"].startswith("asset_hash_mismatch")
+        assert "hairbench bind" in exp_payload["hint"]
+
+        existing_out = tmp_path / f"stale_existing.{fmt}"
+        existing_out.write_bytes(sentinel)
+        r_exp_ex = runner.invoke(
+            hairbench_app,
+            ["export", "--asset", str(trim_p), "--binding", str(old_bind_p), "--format", fmt, "--out", str(existing_out)],
+        )
+        assert r_exp_ex.exit_code == 2, r_exp_ex.output
+        assert existing_out.read_bytes() == sentinel
+
+    anim_out = tmp_path / "stale_anim.npz"
+    anim_out.write_bytes(sentinel)
+    r_anim = runner.invoke(
+        hairbench_app,
+        ["animate", "--asset", str(trim_p), "--binding", str(old_bind_p), "--out-npz", str(anim_out), "--frames", "4"],
+    )
+    assert r_anim.exit_code == 2, r_anim.output
+    assert anim_out.read_bytes() == sentinel
+    assert "hairbench bind" in json.loads(r_anim.output)["hint"]
+
+    # 4. Rebinding on the trimmed asset restores export and produces updated output bytes
+    r_rebind = runner.invoke(
+        hairbench_app,
+        ["bind", "--asset", str(trim_p), "--target-mesh", str(mesh_p), "--out-dir", str(tmp_path / "trim_bind"), "--n-strands", "1024"],
+    )
+    assert r_rebind.exit_code == 0, r_rebind.output
+    fresh_bind_p = Path(json.loads(r_rebind.output)["binding"])
+    for fmt in ("glb", "usda"):
+        orig_out = tmp_path / f"orig.{fmt}"
+        trim_out = tmp_path / f"trim.{fmt}"
+        assert runner.invoke(hairbench_app, ["export", "--asset", str(orig_p), "--binding", str(old_bind_p), "--format", fmt, "--out", str(orig_out)]).exit_code == 0
+        assert runner.invoke(hairbench_app, ["export", "--asset", str(trim_p), "--binding", str(fresh_bind_p), "--format", fmt, "--out", str(trim_out)]).exit_code == 0
+        assert orig_out.read_bytes() != trim_out.read_bytes()

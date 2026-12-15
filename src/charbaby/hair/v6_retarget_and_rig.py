@@ -32,7 +32,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .canonical_asset_v5 import CanonicalGroomV5, CharacterGroomBinding
-from .retarget_groom import IncompatibleAnatomyError
+from .retarget_groom import IncompatibleAnatomyError, bind_points_to_mesh_barycentric
 from .v6_reference_and_hairline import compute_true_cranial_anatomy, project_outside_head_radially_smooth
 
 
@@ -45,6 +45,90 @@ def _topology_hash(verts: np.ndarray, faces: np.ndarray) -> str:
     h.update(np.asarray(faces, dtype=np.int32).tobytes())
     h.update(str(verts.shape).encode("utf-8"))
     return h.hexdigest()[:24]
+
+
+def _mesh_identity_hash(verts: np.ndarray, faces: np.ndarray, hw: np.ndarray) -> str:
+    """Exact digest of rest vertices, ordered faces, and head weights for safe same-head attachment reuse."""
+    v = np.ascontiguousarray(verts, dtype=np.float32) + np.float32(0.0)
+    f = np.ascontiguousarray(faces, dtype=np.int32)
+    w = np.ascontiguousarray(hw, dtype=np.float32).reshape(-1) + np.float32(0.0)
+    h = hashlib.sha256()
+    h.update(f"{v.shape}|{f.shape}|{w.shape}".encode())
+    h.update(v.tobytes())
+    h.update(f.tobytes())
+    h.update(w.tobytes())
+    return h.hexdigest()
+
+
+def _compute_valid_scalp_face_mask(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    hw: np.ndarray,
+    lm: AnatomicalScalpLandmarksV6,
+) -> np.ndarray:
+    """Compute boolean mask of eligible target scalp faces (excluding bare face below hairline & ear pinnae)."""
+    v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    fc = (v0 + v1 + v2) / 3.0
+    f_hw = (hw[faces[:, 0]] + hw[faces[:, 1]] + hw[faces[:, 2]]) / 3.0
+    f_rel = (fc - lm.c_cran[None, :]) / lm.ext[None, :]
+    f_az = np.arctan2(f_rel[:, 0], -f_rel[:, 1])
+    front_w = np.clip(0.5 * (1.0 + np.cos(f_az)), 0.0, 1.0)
+    z_floor = lm.nape_z * (1.0 - front_w) + lm.trichion_z * front_w
+    is_ear_f = (
+        (np.abs(f_rel[:, 0]) > 0.88)
+        & (f_rel[:, 1] > -0.15)
+        & (f_rel[:, 1] < 0.35)
+        & (fc[:, 2] < lm.c_cran[2] + 0.35 * lm.ext[2])
+    )
+    valid_scalp_f = (f_hw > 0.35) & (fc[:, 2] >= z_floor - 0.004) & (~is_ear_f)
+    if int(valid_scalp_f.sum()) < 40:
+        valid_scalp_f = (f_hw > 0.35) & (fc[:, 2] >= lm.c_cran[2] - 0.15 * lm.ext[2])
+    return valid_scalp_f
+
+
+def _validate_source_attachments(
+    tri_idx: np.ndarray,
+    bary: np.ndarray,
+    roots_world: np.ndarray,
+    verts: np.ndarray,
+    faces: np.ndarray,
+    valid_scalp_f: np.ndarray,
+    *,
+    max_tol_m: float = 1e-4,
+) -> tuple[bool, str, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Validate per-guide face IDs and barycentric weights against mesh, scalp mask, and root positions."""
+    n_guides = len(roots_world)
+    ti = np.asarray(tri_idx)
+    br = np.asarray(bary, dtype=np.float64)
+    if ti.ndim != 1 or len(ti) != n_guides or not np.issubdtype(ti.dtype, np.integer):
+        return False, "invalid_tri_idx_shape_or_dtype", None, None, None
+    if br.ndim != 2 or br.shape != (n_guides, 3) or not np.all(np.isfinite(br)):
+        return False, "invalid_bary_shape_or_nonfinite", None, None, None
+    ti_i32 = ti.astype(np.int32)
+    if n_guides == 0:
+        return True, "ok", np.zeros((0, 3), dtype=np.float32), ti_i32, np.zeros((0, 3), dtype=np.float32)
+    if int(ti_i32.min()) < 0 or int(ti_i32.max()) >= len(faces):
+        return False, "tri_idx_out_of_bounds", None, None, None
+    if float(br.min()) < -1e-5:
+        return False, "negative_bary_weights", None, None, None
+    b_sum = br.sum(axis=-1, keepdims=True)
+    if float(np.max(np.abs(b_sum - 1.0))) > 1e-4:
+        return False, "bary_weights_do_not_sum_to_one", None, None, None
+    if not bool(valid_scalp_f[ti_i32].all()):
+        return False, "ineligible_scalp_face", None, None, None
+    br_norm = np.clip(br, 0.0, 1.0)
+    br_norm /= br_norm.sum(axis=-1, keepdims=True)
+    br_f32 = br_norm.astype(np.float32)
+    v_f32 = np.asarray(verts, dtype=np.float32)
+    recon = (
+        br_f32[:, 0:1] * v_f32[faces[ti_i32, 0]]
+        + br_f32[:, 1:2] * v_f32[faces[ti_i32, 1]]
+        + br_f32[:, 2:3] * v_f32[faces[ti_i32, 2]]
+    ).astype(np.float32)
+    max_err = float(np.linalg.norm(recon - np.asarray(roots_world, dtype=np.float32), axis=-1).max())
+    if max_err > max_tol_m:
+        return False, f"root_agreement_exceeded ({max_err * 1000.0:.4f}mm > {max_tol_m * 1000.0:.4f}mm)", None, None, None
+    return True, "ok", recon, ti_i32, br_f32
 
 
 @dataclass
@@ -168,22 +252,30 @@ def project_roots_onto_target_triangles(
     tri_idx = vf_idx[nn_loc].astype(np.int32)
     a, b, c = target_verts[target_faces[tri_idx, 0]], target_verts[target_faces[tri_idx, 1]], target_verts[target_faces[tri_idx, 2]]
 
-    # Exact clamped barycentric projection of query_pts onto triangle (a, b, c)!
-    ab = b - a
-    ac = c - a
-    ap = query_pts - a
+    # Exact clamped barycentric projection of query_pts onto triangle (a, b, c) in float64 with scale-aware guard!
+    a64 = a.astype(np.float64)
+    b64 = b.astype(np.float64)
+    c64 = c.astype(np.float64)
+    q64 = query_pts.astype(np.float64)
+    ab = b64 - a64
+    ac = c64 - a64
+    ap = q64 - a64
     d1 = (ab * ap).sum(axis=-1)
     d2 = (ac * ap).sum(axis=-1)
     d00 = (ab * ab).sum(axis=-1)
     d01 = (ab * ac).sum(axis=-1)
     d11 = (ac * ac).sum(axis=-1)
-    denom = np.maximum(d00 * d11 - d01 * d01, 1e-12)
-    w1 = np.clip((d11 * d1 - d01 * d2) / denom, 0.0, 1.0)
-    w2 = np.clip((d00 * d2 - d01 * d1) / denom, 0.0, 1.0)
+    raw_denom = d00 * d11 - d01 * d01
+    scale4 = d00 * d11
+    cutoff = 32.0 * np.finfo(np.float64).eps * scale4
+    valid_d = (scale4 > 0.0) & (raw_denom > cutoff)
+    denom = np.where(valid_d, raw_denom, 1.0)
+    w1 = np.where(valid_d, np.clip((d11 * d1 - d01 * d2) / denom, 0.0, 1.0), 0.0)
+    w2 = np.where(valid_d, np.clip((d00 * d2 - d01 * d1) / denom, 0.0, 1.0), 0.0)
     s = w1 + w2
     over = s > 1.0
-    w1 = np.where(over, w1 / np.maximum(s, 1e-8), w1)
-    w2 = np.where(over, w2 / np.maximum(s, 1e-8), w2)
+    w1 = np.where(over, w1 / np.maximum(s, 1e-12), w1)
+    w2 = np.where(over, w2 / np.maximum(s, 1e-12), w2)
     w0 = np.clip(1.0 - w1 - w2, 0.0, 1.0)
     bary = np.stack([w0, w1, w2], axis=-1).astype(np.float32)
     bary /= np.maximum(bary.sum(axis=-1, keepdims=True), 1e-8)
@@ -196,10 +288,16 @@ def encode_guides_to_anatomical_canonical_v6(
     guides_world: np.ndarray,
     source_verts: np.ndarray,
     source_faces: np.ndarray,
-    source_hw: np.ndarray,
+    source_hw: np.ndarray | None,
+    *,
+    source_tri_idx: np.ndarray | None = None,
+    source_bary: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Encode world guides into target-independent anatomical coordinates & cranial frames for lossless retargeting."""
-    lm = extract_anatomical_landmarks_v6(source_verts, source_faces, source_hw)
+    sv = np.asarray(source_verts, dtype=np.float32)
+    sf = np.asarray(source_faces, dtype=np.int32)
+    shw = np.ones(len(sv), dtype=np.float32) if source_hw is None else np.asarray(source_hw, dtype=np.float32).reshape(-1)
+    lm = extract_anatomical_landmarks_v6(sv, sf, shw)
     roots = guides_world[:, 0, :].astype(np.float32)
     uv_anat = points_to_anatomical_scalp_coords(roots, lm)
     frames = build_anatomical_cranial_frames(roots, lm)  # (G, 3, 3) rows = [e_lat, e_tan, e_rad]
@@ -209,6 +307,42 @@ def encode_guides_to_anatomical_canonical_v6(
     # Detect whether source anterior hairline tips lift upward/outward (non-bang style!) or hang down (bangs)
     ant_m = (roots[:, 1] - lm.c_cran[1]) < -0.04
     ant_tip_dz = float((guides_world[ant_m, -1, 2] - roots[ant_m, 2]).mean()) if np.any(ant_m) else 0.0
+
+    valid_src_f = _compute_valid_scalp_face_mask(sv, sf, shw, lm)
+    saved_tri: np.ndarray | None = None
+    saved_bary: np.ndarray | None = None
+    provenance = "unavailable"
+    if source_tri_idx is not None or source_bary is not None:
+        if source_tri_idx is None or source_bary is None:
+            raise ValueError("Both source_tri_idx and source_bary must be provided together")
+        ok, why, _, val_tri, val_bary = _validate_source_attachments(
+            source_tri_idx, source_bary, roots, sv, sf, valid_src_f,
+        )
+        if not ok:
+            raise ValueError(f"Invalid authored source attachments: {why}")
+        saved_tri, saved_bary = val_tri, val_bary
+        provenance = "authored"
+    else:
+        tri_auto, bary_auto, pts_auto, _ = bind_points_to_mesh_barycentric(
+            roots, sv, sf, allowed_face_mask=valid_src_f, k_candidates=32,
+        )
+        # Refine any points near high-valence poles/slivers where centroid kNN may miss the containing face.
+        miss_idx = np.flatnonzero(np.linalg.norm(pts_auto - roots, axis=-1) > 1e-5)
+        if len(miss_idx) > 0:
+            n_valid_f = int(valid_src_f.sum())
+            k_ref = max(64, min(n_valid_f, 512))
+            tri_ref, bary_ref, _, _ = bind_points_to_mesh_barycentric(
+                roots[miss_idx], sv, sf, allowed_face_mask=valid_src_f, k_candidates=k_ref,
+            )
+            tri_auto[miss_idx] = tri_ref
+            bary_auto[miss_idx] = bary_ref
+        ok, _, _, val_tri, val_bary = _validate_source_attachments(
+            tri_auto, bary_auto, roots, sv, sf, valid_src_f,
+        )
+        if ok:
+            saved_tri, saved_bary = val_tri, val_bary
+            provenance = "exact_surface_bind"
+
     return {
         "source_lm": lm,
         "uv_anat": uv_anat,
@@ -216,6 +350,11 @@ def encode_guides_to_anatomical_canonical_v6(
         "seg_lens": seg_lens,
         "anterior_tip_dz_m": ant_tip_dz,
         "is_upward_or_swept_front": bool(ant_tip_dz > -0.015),
+        "source_mesh_hash": _mesh_identity_hash(sv, sf, shw),
+        "source_roots_world": roots.copy(),
+        "source_tri_idx": saved_tri,
+        "source_bary": saved_bary,
+        "source_attachment_provenance": provenance,
     }
 
 
@@ -244,33 +383,46 @@ def retarget_groom_style_preserving_v6(
     # Compute anatomical coordinates of all valid target scalp faces (excluding face below trichion & ear pinnae!)
     v0, v1, v2 = tv[tf[:, 0]], tv[tf[:, 1]], tv[tf[:, 2]]
     fc = (v0 + v1 + v2) / 3.0
-    f_hw = (thw[tf[:, 0]] + thw[tf[:, 1]] + thw[tf[:, 2]]) / 3.0
-    f_rel = (fc - lm_t.c_cran[None, :]) / lm_t.ext[None, :]
-    f_az = np.arctan2(f_rel[:, 0], -f_rel[:, 1])
-    front_w = np.clip(0.5 * (1.0 + np.cos(f_az)), 0.0, 1.0)
-    z_floor = lm_t.nape_z * (1.0 - front_w) + lm_t.trichion_z * front_w
-    # Exclude ear pinnae (`|x/rx| > 0.88` and near mid-ear Y/Z) and bare face below z_floor!
-    is_ear_f = (np.abs(f_rel[:, 0]) > 0.88) & (f_rel[:, 1] > -0.15) & (f_rel[:, 1] < 0.35) & (fc[:, 2] < lm_t.c_cran[2] + 0.35 * lm_t.ext[2])
-    valid_scalp_f = (f_hw > 0.35) & (fc[:, 2] >= z_floor - 0.004) & (~is_ear_f)
-    if int(valid_scalp_f.sum()) < 40:
-        valid_scalp_f = (f_hw > 0.35) & (fc[:, 2] >= lm_t.c_cran[2] - 0.15 * lm_t.ext[2])
+    valid_scalp_f = _compute_valid_scalp_face_mask(tv, tf, thw, lm_t)
 
-    # Map source anatomical `(u_az, v_el_anat)` directly onto matching target anatomical scalp triangles!
     src_uv = encoded_src["uv_anat"]
-    f_uv = points_to_anatomical_scalp_coords(fc, lm_t)
-    # Periodic azimuth embedding `(cos(2pi u), sin(2pi u), v_el * 1.6)` guarantees seamless wrap across rear occiput!
-    def _embed(uv: np.ndarray) -> np.ndarray:
-        ang = uv[:, 0] * (2.0 * math.pi)
-        return np.stack([np.cos(ang), np.sin(ang), uv[:, 1] * 1.8], axis=-1).astype(np.float64)
+    loc = encoded_src["curves_local_anat"]  # (G, K, 3)
+    target_mesh_hash = _mesh_identity_hash(tv, tf, thw)
+    is_same_head = encoded_src.get("source_mesh_hash") == target_mesh_hash
 
-    vf_idx = np.nonzero(valid_scalp_f)[0]
-    _, nn_uv = cKDTree(_embed(f_uv[vf_idx])).query(_embed(src_uv), k=1, workers=-1)
-    q_pts = fc[vf_idx[nn_uv]]
-    roots_t, tri_idx, bary = project_roots_onto_target_triangles(q_pts, tv, tf, valid_scalp_f)
+    identity_attachment_reused = False
+    src_tri = encoded_src.get("source_tri_idx")
+    src_bary = encoded_src.get("source_bary")
+    src_roots = encoded_src.get("source_roots_world")
+    if (
+        is_same_head
+        and src_tri is not None
+        and src_bary is not None
+        and src_roots is not None
+        and len(src_roots) == len(loc) == len(src_uv)
+    ):
+        ok_att, _, recon_r, val_tri, val_bary = _validate_source_attachments(
+            src_tri, src_bary, src_roots, tv, tf, valid_scalp_f,
+        )
+        if ok_att and recon_r is not None and val_tri is not None and val_bary is not None:
+            roots_t, tri_idx, bary = recon_r, val_tri, val_bary
+            identity_attachment_reused = True
+
+    if not identity_attachment_reused:
+        # Map source anatomical `(u_az, v_el_anat)` directly onto matching target anatomical scalp triangles!
+        f_uv = points_to_anatomical_scalp_coords(fc, lm_t)
+        # Periodic azimuth embedding `(cos(2pi u), sin(2pi u), v_el * 1.6)` guarantees seamless wrap across rear occiput!
+        def _embed(uv: np.ndarray) -> np.ndarray:
+            ang = uv[:, 0] * (2.0 * math.pi)
+            return np.stack([np.cos(ang), np.sin(ang), uv[:, 1] * 1.8], axis=-1).astype(np.float64)
+
+        vf_idx = np.nonzero(valid_scalp_f)[0]
+        _, nn_uv = cKDTree(_embed(f_uv[vf_idx])).query(_embed(src_uv), k=1, workers=-1)
+        q_pts = fc[vf_idx[nn_uv]]
+        roots_t, tri_idx, bary = project_roots_onto_target_triangles(q_pts, tv, tf, valid_scalp_f)
 
     # Transport local guide curves through target's smooth anatomical cranial frames!
     frames_t = build_anatomical_cranial_frames(roots_t, lm_t)  # (G, 3, 3)
-    loc = encoded_src["curves_local_anat"]  # (G, K, 3)
     # In preserve-length mode keep exact metric offsets; otherwise gently scale by cranial ratio
     rel_t = np.einsum("gij,gki->gkj", frames_t, loc).astype(np.float32)
     g_t = roots_t[:, None, :] + rel_t
@@ -342,24 +494,31 @@ def retarget_groom_style_preserving_v6(
     sp[:, 2] = np.minimum(flat[:, 2], lm_t.c_cran[2] + 0.015)
     pen_cnt = int((np.linalg.norm(flat - sp, axis=-1) < np.linalg.norm(tv[ni] - sp, axis=-1) - 0.001).sum())
 
+    audit: dict[str, Any] = {
+        "character_id": character_id,
+        "target_n_verts": int(len(tv)),
+        "target_n_faces": int(len(tf)),
+        "topology_hash": lm_t.topology_hash,
+        "max_root_error_mm": round(root_err_mm, 5),
+        "p95_length_error_pct": round(float(np.percentile(len_err_pct, 95)), 3),
+        "hairline_vs_trichion_err_mm": round(hl_err_mm, 2),
+        "src_ant_tip_dz_mm": round(float(encoded_src["anterior_tip_dz_m"] * 1000.0), 2),
+        "dst_ant_tip_dz_mm": round(dst_tip_dz_mm, 2),
+        "guide_interior_penetrations": pen_cnt,
+        "identity_attachment_reused": bool(identity_attachment_reused),
+    }
+    if is_same_head and src_roots is not None and len(src_roots) == len(g_t):
+        id_disp_mm = np.linalg.norm(g_t[:, 0, :] - np.asarray(src_roots, dtype=np.float32), axis=-1) * 1000.0
+        audit["identity_root_error_max_mm"] = round(float(id_disp_mm.max()), 6)
+        audit["identity_roots_over_0_1mm"] = int((id_disp_mm > 0.1).sum())
+
     return {
         "guides_world": g_t.astype(np.float32),
         "roots_world": roots_t.astype(np.float32),
         "tri_idx": tri_idx,
         "bary": bary,
         "landmarks": lm_t,
-        "audit": {
-            "character_id": character_id,
-            "target_n_verts": int(len(tv)),
-            "target_n_faces": int(len(tf)),
-            "topology_hash": lm_t.topology_hash,
-            "max_root_error_mm": round(root_err_mm, 5),
-            "p95_length_error_pct": round(float(np.percentile(len_err_pct, 95)), 3),
-            "hairline_vs_trichion_err_mm": round(hl_err_mm, 2),
-            "src_ant_tip_dz_mm": round(float(encoded_src["anterior_tip_dz_m"] * 1000.0), 2),
-            "dst_ant_tip_dz_mm": round(dst_tip_dz_mm, 2),
-            "guide_interior_penetrations": pen_cnt,
-        },
+        "audit": audit,
     }
 
 
