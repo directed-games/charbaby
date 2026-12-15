@@ -15,15 +15,25 @@
 | **NVIDIA GPU with CUDA** | Used for the face fit and Marigold. The development machine has 24 GB of VRAM. `charbaby build --cpu-only` and `CHARBABY_FIT_DEVICE=cpu` give a slower CPU path. |
 | **Rust toolchain** (optional) | Builds the `charbaby_core` acceleration library. Without it charbaby falls back to NumPy. |
 
-Development so far has been on Windows 11 in PowerShell, so the commands below are PowerShell. Expect rough edges on macOS and Linux (and tell me about them).
+Development so far has been on Windows 11 in PowerShell. Commands below are shown for PowerShell and for macOS/Linux (bash/zsh); only the venv activation line differs. Expect rough edges on macOS and Linux (and tell me about them). Macs have no CUDA, so use the CPU path there (`--cpu-only`, see the table above).
 
 ### 2. Install
 
 ```powershell
+# Windows (PowerShell)
 git clone https://github.com/directed-games/charbaby.git
 cd charbaby
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev,gpu]"
+```
+
+```bash
+# macOS / Linux (bash or zsh)
+git clone https://github.com/directed-games/charbaby.git
+cd charbaby
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -e ".[dev,gpu]"
 ```
 
